@@ -133,7 +133,8 @@ def main():
         status, _, body = post(base, {"package": package, "scenario": json.dumps({**SCENARIO, "clock": "25:61:00"}).encode()})
         check("400 scenario_invalid (clock)", status == 400 and b"scenario_invalid" in body, f"{status}")
 
-        # Пакет с манифестом, но без значимых файлов: прошивка отказывает при stage
+        # Пакет с манифестом, но без значимых файлов: прошивка отказывает при stage. Текст — installer_errors
+        # в web_server/http_api/api_apps.c (с c96a5a63, FW-1273, вместо «Wrong app manifest»)
         broken = io.BytesIO()
         with tarfile.open(fileobj=broken, mode="w") as archive:
             data = b'{"id":"app.fsim.broken","name":"B"}'
@@ -143,7 +144,7 @@ def main():
         status, _, body = post(base, {"package": broken.getvalue(), "scenario": scenario})
         detail = json.loads(body) if status == 422 else {}
         check("422 от прошивки: error_code, текст прошивки как есть и этап", status == 422 and detail.get("error_code") == "manifest_error"
-              and detail.get("error") == "Wrong app manifest" and detail.get("stage") == "stage", f"{status} {body[:140]!r}")
+              and detail.get("error") == "Invalid or missing app manifest" and detail.get("stage") == "stage", f"{status} {body[:140]!r}")
 
         # Успех и 429: второй запрос во время первого
         outcome = {}

@@ -235,6 +235,7 @@ add_executable(fsim
     ${TARGET_DIR}/src/fsim_display.c
     ${TARGET_DIR}/src/fsim_low_power.c
     ${TARGET_DIR}/src/fsim_power.c
+    ${FW_DIR}/applications/services/power/power_service/power_api_misc.c
     ${TARGET_DIR}/src/fsim_version.c
     ${TARGET_DIR}/src/main.c
     ${TARGET_DIR}/src/fsim_hal.c
