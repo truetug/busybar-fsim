@@ -53,7 +53,7 @@ SUBMODULES = [
     "lib/mongoose", "lib/mbedtls", "lib/cjson", "lib/microtar", "lib/heatshrink", "lib/zlib", "lib/stb/stb_repo",
 ]
 # Этапы, провал которых — вина коммита: повторять бессмысленно, пока не выйдет новый. Остальные (sync, sd, package,
-# push) качают исходники, пакеты CI, apt и пишут в реестр: их сбой обычно сетевой, такой коммит пробуем снова.
+# tag, push) качают исходники, пакеты CI, apt и работают с Docker и реестром: виноват не коммит, пробуем его снова.
 COMMIT_STAGES = ("build", "smoke", "recorder-test", "network-test", "stream-test")
 FAILURE_KEYS = ("failed_commit", "failed_stage", "alerted_at")  # следы сбоя в состоянии цели
 REMIND_AFTER_S = 24 * 60 * 60  # как часто напоминать о цели, которая так и не починена
@@ -248,7 +248,10 @@ def alert(work: Path, target: str, info: dict, summary: str, problem: str) -> Pa
     )
     command = os.environ.get("FSIM_WATCH_NOTIFY")
     if command:
-        subprocess.run([*command.split(), str(path)], check=False)
+        try:
+            subprocess.run([*command.split(), str(path)], check=False)
+        except OSError as error:  # команда не запустилась: сбой цели всё равно должен попасть в state.json
+            print(f"FSIM_WATCH_NOTIFY не запустилась: {error}", file=sys.stderr)
     return path
 
 
@@ -332,6 +335,7 @@ def process(work: Path, target: str, state: dict, force: bool, dry_run: bool, pu
                                  f"fsim-runtime-stream:{tag}"], capture_output=True, text=True)
         if stream.returncode != 0:
             raise RuntimeError(f"контракт fsim-stream не прошёл:\n{stream.stdout[-6000:]}{stream.stderr[-1500:]}")
+        stage = "tag"
         run(["docker", "tag", image, f"fsim-runtime:{target}-current"])
         run(["docker", "tag", f"fsim-runtime-recorder:{tag}", f"fsim-runtime-recorder:{target}-current"])
         run(["docker", "tag", f"fsim-runtime-stream:{tag}", f"fsim-runtime-stream:{target}-current"])

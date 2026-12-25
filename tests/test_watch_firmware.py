@@ -245,7 +245,7 @@ class WatcherCase(unittest.TestCase):
             if any(script in word for word in words):
                 self.stages.append(name)
                 return self.broken_stage == name
-        return False
+        return self.broken_stage == "tag" and words[:2] == ["docker", "tag"]
 
     def run_checked(self, command, **kwargs) -> subprocess.CompletedProcess:
         """Подмена watcher.run: ненулевой код — исключение, как у настоящей."""
@@ -528,6 +528,28 @@ class ProcessTest(WatcherCase):
         self.broken_stage = None
         self.assert_green(self.launch())
         self.assertEqual(self.state["release"]["commit"], BROKEN["commit"])
+
+    def test_docker_tag_failure_does_not_blame_the_commit(self) -> None:
+        """Проверки прошли, но Docker не перенёс теги: коммит исправен, следующий запуск собирает его снова."""
+        self.versions["release"] = BROKEN
+        self.broken_stage = "tag"
+        self.assert_red(self.launch())
+        self.assertNotIn("failed_commit", self.state["release"])
+        self.now += HOUR
+        self.broken_stage = None
+        self.assert_green(self.launch())
+        self.assertEqual(self.state["release"]["commit"], BROKEN["commit"])
+
+    def test_missing_notify_command_keeps_the_failure(self) -> None:
+        """Команды тревоги нет на диске: запуск красный, сбой всё равно запомнен."""
+        self.versions["release"] = BROKEN
+        self.broken_stage = "build"
+        with (
+            mock.patch.dict(os.environ, {"FSIM_WATCH_NOTIFY": "/no/such/notify"}),
+            mock.patch.object(watcher.subprocess, "run", side_effect=FileNotFoundError("/no/such/notify")),
+        ):
+            self.assert_red(self.launch())
+        self.assertEqual(self.state["release"]["failed_commit"], BROKEN["commit"])
 
     def test_state_of_the_previous_watcher_version(self) -> None:
         # старый state.json времени тревоги не хранит; тревога при этом не теряется навсегда
