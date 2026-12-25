@@ -119,7 +119,7 @@ def parse_scenario(text: str) -> dict:
 
 def has_pax_headers(data: bytes) -> bool:
     """В tar есть расширенные заголовки PAX (typeflag x / g). Распаковщик tar в прошивке их не понимает: файлы
-    пропускаются, и установка заканчивается загадочным «Wrong app manifest». Проверяем сырые заголовки."""
+    пропускаются, и установка заканчивается загадочным «Invalid or missing app manifest». Проверяем сырые заголовки."""
     import gzip
 
     if data[:2] == b"\x1f\x8b":  # прошивка сама определяет сжатие
