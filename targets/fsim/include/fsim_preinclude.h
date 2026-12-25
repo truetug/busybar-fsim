@@ -13,6 +13,8 @@
 char* itoa(int value, char* str, int base);
 char* utoa(unsigned value, char* str, int base);
 char* ultoa(unsigned long value, char* str, int base);
+/* а эту — в string.h (nav_bar.c) */
+char* strupr(char* str);
 /* Сервисам прошивки нельзя возвращаться (svc_startup: «Service threads MUST NOT return»).
    Подмены fsim после регистрации записи засыпают навсегда. */
 #define FSIM_SERVICE_PARK()                       \

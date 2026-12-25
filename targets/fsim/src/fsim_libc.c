@@ -63,6 +63,15 @@ size_t strlcpy(char* dst, const char* src, size_t size) {
     return length;
 }
 
+/* strupr: расширение newlib, в glibc нет. Меняет строку на месте; toupper — только ASCII (локаль «C») */
+#include <ctype.h>
+char* strupr(char* str) {
+    for(char* symbol = str; *symbol; symbol++) {
+        *symbol = (char)toupper((unsigned char)*symbol);
+    }
+    return str;
+}
+
 #if !defined(__EMSCRIPTEN__)
 /* POSIX-порт FreeRTOS блокирует в потоках задач все сигналы. Заблокированный синхронный
    SIGSEGV убивает процесс молча, мимо обработчика с backtrace — поэтому их не блокируем. */

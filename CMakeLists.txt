@@ -181,6 +181,8 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
 # (и на furi.h в нём) рассчитаны glue прошивки и lib/fetch. CUSTOM → конфиг подключится, и он
 # переключает архитектуру на UNIX.
 add_compile_definitions(MG_ARCH=0 "MBEDTLS_CONFIG_FILE=\"mbedtls_cfg.h\"")
+# lib/fetch и lib/http — целиком: состав файлов меняется от версии к версии (http_method.c — с 1.4, fetch_chunked.c — с 1.5)
+file(GLOB FSIM_FETCH_SOURCES ${FW_DIR}/lib/fetch/*.c ${FW_DIR}/lib/http/*.c)
 # Сеть: mongoose прошивки на сокетах хоста (свой mongoose_config.h), glue и DNS из f21 — как есть
 set(FSIM_NET_SOURCES
     ${FW_DIR}/lib/xpm/xpm.c
@@ -193,10 +195,7 @@ set(FSIM_NET_SOURCES
     ${FW_DIR}/lib/mongoose/mongoose.c
     ${FW_DIR}/targets/f21/mongoose/mongoose_glue.c
     ${FW_DIR}/targets/f21/mongoose/mongoose_dns.c
-    ${FW_DIR}/lib/fetch/fetch.c
-    ${FW_DIR}/lib/fetch/fetch_loader.c
-    ${FW_DIR}/lib/http/http_headers.c
-    ${FW_DIR}/lib/http/http_response.c)
+    ${FSIM_FETCH_SOURCES})
 
 # JerryScript: amalgam и glue f21 — как есть; настройки JERRY_* берём из lib/jerryscript.scons
 set(JERRY_DIR ${FW_DIR}/lib/jerryscript/amalgam)
@@ -294,7 +293,9 @@ target_include_directories(fsim PRIVATE
     ${RTOS}/portable/ThirdParty/GCC/Posix
     ${RTOS}/portable/ThirdParty/GCC/Posix/utils
     # после FreeRTOS: в toolbox есть свой timers.h (js_app ищет здесь <color.h>)
-    ${FW_DIR}/lib/toolbox)
+    ${FW_DIR}/lib/toolbox
+    # корень прошивки: js_runner подключает <lib/fetch/fetch.h>, <lib/jerryscript/...> (fbt ищет заголовки и от корня)
+    ${FW_DIR})
 
 # Без PIE адреса из backtrace() при падении сразу годятся для addr2line (gdb в эмуляции amd64 не работает)
 if(EMSCRIPTEN)
