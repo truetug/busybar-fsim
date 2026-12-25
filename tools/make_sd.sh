@@ -33,6 +33,10 @@ tar -xf "$WORK/resources.tar" -C "$WORK/ext"
 # web_server/http_api/api_root.c) — то же, что «Settings → доступ к API» на баре
 mkdir -p "$WORK/ext/apps_data/web_server"
 printf '{"access_mode":1}\n' > "$WORK/ext/apps_data/web_server/access.json"
+# Бар уже включали: без этого файла Power On (applications/main/power_on/power_on.c, POWER_ON_DONE_PATH) крутит анимацию
+# первого включения и до 15 минут ждёт кнопку — запущенное по API приложение не стартует, пока её не нажмут
+mkdir -p "$WORK/ext/apps_data/power_on"
+: > "$WORK/ext/apps_data/power_on/done.txt"
 tar -xzf "$WORK/bkp.tgz" -C "$WORK/bkp"
 
 START=2048
