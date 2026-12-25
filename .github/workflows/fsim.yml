@@ -4,7 +4,8 @@
 # контракт рекордера, и только после этого двигает теги stable / dev-current. Публикует только запуск на main:
 # на другой ветке — сборка и проверки без отправки в GHCR.
 # Падение job = письмо о провале workflow от GitHub (на почту аккаунта; в настройках уведомлений Actions
-# оставить «только упавшие»). Сломанный коммит повторно не собирается, пока не выйдет новый.
+# оставить «только упавшие»). Сломанный коммит повторно не собирается, пока не выйдет новый: job зелёный
+# с предупреждением и раз в сутки снова красный.
 name: fsim
 
 on:
@@ -39,13 +40,17 @@ jobs:
       - uses: actions/checkout@v4
 
       # Состояние наблюдателя (state.json) и кэш исходников / сборки между запусками. Если кэш пропал,
-      # наблюдатель просто пересоберёт и опубликует то же самое.
+      # наблюдатель просто пересоберёт и опубликует то же самое. Восстановление и сохранение разделены:
+      # actions/cache целиком сохраняет только после успешного job, и сломанный коммит забывался бы.
       - name: Restore watcher state
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/fsim-watch
-          key: fsim-watch-${{ github.run_id }}
+          key: fsim-watch-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: fsim-watch-
+
+      - name: Remember the restored state
+        run: cp ~/.cache/fsim-watch/state.json "$RUNNER_TEMP/state-before.json" 2>/dev/null || true
 
       - name: Build the builder image
         run: docker build -t fsim-build .
@@ -74,6 +79,23 @@ jobs:
           fi
           echo "watch_firmware.py ${args[*]}"
           python3 tools/watch_firmware.py "${args[@]}"
+
+      # Ежечасный запуск без новостей состояние не меняет — новый кэш не пишем, чтобы не вытеснять старые
+      - name: Check whether the state changed
+        id: state
+        if: always()
+        run: |
+          state=~/.cache/fsim-watch/state.json
+          if [ -f "$state" ] && ! cmp -s "$state" "$RUNNER_TEMP/state-before.json"; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save watcher state
+        if: always() && steps.state.outputs.changed == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/fsim-watch
+          key: fsim-watch-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Keep alerts and reports
         if: always()

@@ -9,7 +9,7 @@
   <имя>     — любая папка каталога сборок (например 1.3.1-rc) — как release.
 
 Для каждой цели:
-  1. сверка с состоянием: коммит не изменился — ничего не делаем;
+  1. сверка с состоянием (decide): коммит не изменился — ничего не делаем;
   2. исходники этого коммита с анонимного https GitHub (нужные подмодули, depth 1);
   3. сборка fsim в docker (образ fsim-build) и образ SD из CI-пакетов ТОГО ЖЕ коммита;
   4. образы fsim-runtime, fsim-runtime-recorder и fsim-runtime-stream (<цель>-<коммит>), смоук прошивки
@@ -18,7 +18,8 @@
      (его берёт каталог; dev — только ранний сигнал о поломках и отличиях от stable);
      не прошёл — current остаётся на последней рабочей сборке, пишется alerts/<время>-<цель>.md
      и вызывается FSIM_WATCH_NOTIFY (команда, получает путь к файлу), код выхода 2.
-     Сломанный коммит повторно не собирается, пока не выйдет новый или не задан --force.
+     Сломанный коммит повторно не собирается, пока не выйдет новый или не задан --force: в следующих запусках
+     предупреждение и код 0, но раз в сутки — снова тревога и код 2, пока цель не починена.
 
 --push ghcr.io/<владелец> (или FSIM_REGISTRY) — после успешного прохода отправить образы
 <префикс>/fsim-runtime[-recorder]:<цель>-<коммит>, :<цель>-current и (для release) :stable.
@@ -39,6 +40,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from enum import StrEnum
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -50,7 +52,61 @@ SUBMODULES = [
     "fbt_layers/core_libs", "fbt_layers/freertos", "fbt_layers/fbtng", "lib/lvgl", "lib/jerryscript",
     "lib/mongoose", "lib/mbedtls", "lib/cjson", "lib/microtar", "lib/heatshrink", "lib/zlib", "lib/stb/stb_repo",
 ]
+# Этапы, провал которых — вина коммита: повторять бессмысленно, пока не выйдет новый. Остальные (sync, sd, package,
+# push) качают исходники, пакеты CI, apt и пишут в реестр: их сбой обычно сетевой, такой коммит пробуем снова.
+COMMIT_STAGES = ("build", "smoke", "recorder-test", "network-test", "stream-test")
+FAILURE_KEYS = ("failed_commit", "failed_stage", "alerted_at")  # следы сбоя в состоянии цели
+REMIND_AFTER_S = 24 * 60 * 60  # как часто напоминать о цели, которая так и не починена
 PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY")
+
+
+class Decision(StrEnum):
+    """Что делать с целью в этом запуске."""
+
+    BUILD = "build"          # собирать и проверять
+    UNCHANGED = "unchanged"  # коммит уже прошёл — делать нечего
+    WAIT = "wait"            # коммит уже не прошёл — ждём новый, только предупреждение
+    REMIND = "remind"        # то же, но с последней тревоги прошли сутки — снова тревога
+
+
+def decide(known: dict, commit: str, now: float, force: bool = False) -> Decision:
+    """Решение по состоянию цели и коммиту из CI. Обработанным считаем только успешный проход: после сбоя
+    публикации или сети (status failed без failed_commit) коммит пробуем снова."""
+    if force:
+        return Decision.BUILD
+    if known.get("failed_commit") == commit:
+        overdue = now - known.get("alerted_at", 0) >= REMIND_AFTER_S
+        return Decision.REMIND if overdue else Decision.WAIT
+    if known.get("commit") == commit and known.get("status") == "ok":
+        return Decision.UNCHANGED
+    return Decision.BUILD
+
+
+def state_after_success(info: dict, image: str, now: float) -> dict:
+    """Состояние цели после успеха: с чистого листа, без следов прошлых сбоев."""
+    return {"commit": info["commit"], "build": info["build"], "status": "ok", "image": image, "checked_at": now}
+
+
+def state_after_failure(known: dict, commit: str, stage: str, now: float) -> dict:
+    """Состояние цели после сбоя: commit и build остаются от последней рабочей сборки. Коммит запоминаем как
+    сломанный, только если виноват он сам; сбой сети времени не пишет — иначе состояние менялось бы каждый час."""
+    state = {key: value for key, value in known.items() if key not in FAILURE_KEYS}
+    state["status"] = "failed"
+    if stage in COMMIT_STAGES:
+        state.update(failed_commit=commit, failed_stage=stage, alerted_at=now)
+    return state
+
+
+def state_after_reminder(known: dict, now: float) -> dict:
+    """Состояние цели после повторной тревоги: следующая — через сутки."""
+    return {**known, "alerted_at": now}
+
+
+def failure_summary(target: str, info: dict, known: dict) -> str:
+    """Одна строка о сломанной цели: какая версия не проходит и на какой остались образы."""
+    working = f"{known.get('build', '?')} @ {known['commit']}" if known.get("commit") else "нет"
+    return (f"fsim {target}: {info['build']} @ {info['commit']} не проходит (этап {known.get('failed_stage', '?')}); "
+            f"последняя рабочая сборка: {working}")
 
 
 def run(command: list[str], **kwargs) -> subprocess.CompletedProcess:
@@ -134,17 +190,21 @@ def docker_run(work: Path, name: str, script: str) -> None:
          "-w", "/fsim", BUILDER_IMAGE, "sh", "-c", script])
 
 
-def build(work: Path, target: str, info: dict) -> tuple[Path, Path]:
-    """Бинарник fsim и образ SD, собранные из одного коммита."""
+def build(work: Path, target: str, info: dict) -> Path:
+    """Бинарник fsim из исходников коммита."""
     build_dir = f"/work/build-{target}"
     docker_run(work, target, (
         f"cmake -S . -B {build_dir} -G Ninja -DFW_DIR=/fw -DFSIM_GIT_HASH={info['commit']} "
         f"-DFSIM_GIT_BRANCH={target} >/dev/null && cmake --build {build_dir}"
     ))
-    sd = work / f"sd-{target}.img"
+    return work / f"build-{target}" / "fsim"
+
+
+def make_sd(work: Path, target: str, info: dict) -> Path:
+    """Образ SD из пакетов CI того же коммита."""
     commit_filter = info["commit"] if target == "dev" else ""
     docker_run(work, target, f"sh tools/make_sd.sh {info['build']} /work/sd-{target}.img {commit_filter}")
-    return work / f"build-{target}" / "fsim", sd
+    return work / f"sd-{target}.img"
 
 
 def firmware_id(target: str, info: dict) -> str:
@@ -174,11 +234,14 @@ def save_openapi(work: Path, target: str, info: dict, state: dict) -> None:
         print(f"[{target}] openapi не сохранён: {error}", file=sys.stderr)
 
 
-def alert(work: Path, target: str, info: dict, problem: str) -> Path:
+def alert(work: Path, target: str, info: dict, summary: str, problem: str) -> Path:
+    """Тревога: файл в alerts/, команда FSIM_WATCH_NOTIFY и аннотация ::error:: в GitHub Actions."""
+    print(f"::error::{summary}", flush=True)
     path = work / "alerts" / f"{time.strftime('%Y%m%d-%H%M%S')}-{target}.md"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         f"# fsim: сборка {target} {info['commit']} не прошла\n\n"
+        f"{summary}\n\n"
         f"Виртуальный бар **остаётся на последней рабочей сборке** (`fsim-runtime:{target}-current`).\n\n"
         f"Причина:\n\n```\n{problem}\n```\n\n"
         f"Повторить после правки: `tools/watch_firmware.py --targets {target} --force`.\n"
@@ -209,27 +272,43 @@ def publish(prefix: str, target: str, tag: str) -> None:
 
 
 def process(work: Path, target: str, state: dict, force: bool, dry_run: bool, push: str | None = None) -> bool:
-    info = resolve(target)
+    """Одна цель за один запуск. Возвращает False, если job должен покраснеть; состояние правит в state."""
     known = state.get(target, {})
+    try:
+        info = resolve(target)
+    except Exception as error:  # noqa: BLE001 — каталог сборок или GitHub недоступен: остальные цели не страдают
+        print(f"::error::fsim {target}: не удалось узнать последнюю сборку: {' '.join(str(error).split())}", flush=True)
+        return False
     print(f"[{target}] CI: {info['build']} @ {info['commit']}; состояние: {known.get('commit')} {known.get('status')}")
+    decision = decide(known, info["commit"], time.time(), force)
     if dry_run:
+        print(f"[{target}] решение: {decision}")
         return True
-    # Обработанным считаем только успешный проход: после сбоя публикации или сети коммит пробуем снова
-    if known.get("commit") == info["commit"] and known.get("status") == "ok" and not force:
+    if decision is Decision.UNCHANGED:
         print(f"[{target}] без изменений")
         return True
+    if decision is Decision.WAIT:
+        print(f"::warning::{failure_summary(target, info, known)}; жду новый коммит или --force", flush=True)
+        return True
+    if decision is Decision.REMIND:
+        state[target] = state_after_reminder(known, time.time())
+        path = alert(work, target, info, failure_summary(target, info, known),
+                     "коммит уже не прошёл, нового нет — причина в первой тревоге")
+        print(f"[{target}] всё ещё не починено, тревога: {path}", file=sys.stderr)
+        return False
     stage = "sync"
     try:
         sync_sources(work, info)
         stage = "build"
-        binary, sd = build(work, target, info)
+        binary = build(work, target, info)
+        stage = "sd"
+        sd = make_sd(work, target, info)
+        stage = "package"
         image = f"fsim-runtime:{target}-{info['commit']}"
         run([str(ROOT / "tools" / "package_runtime.sh"), image], env={
             **os.environ, "FSIM_BINARY": str(binary), "FSIM_SD": str(sd), "FSIM_FIRMWARE": firmware_id(target, info)})
-        stage = "recorder"
         tag = f"{target}-{info['commit']}"
         run([str(ROOT / "tools" / "package_recorder.sh"), tag])
-        stage = "stream"
         run([str(ROOT / "tools" / "package_stream.sh"), tag])
         stage = "smoke"
         report = work / "reports" / f"{target}-{info['commit']}.json"
@@ -237,22 +316,22 @@ def process(work: Path, target: str, state: dict, force: bool, dry_run: bool, pu
         smoke = subprocess.run([sys.executable, str(ROOT / "tools" / "smoke_runtime.py"), image, "--report", str(report)],
                                capture_output=True, text=True)
         if smoke.returncode != 0:
-            raise RuntimeError(f"смоук не прошёл (отчёт {report}):\n{smoke.stdout[-6000:]}")
+            raise RuntimeError(f"смоук не прошёл (отчёт {report}):\n{smoke.stdout[-6000:]}{smoke.stderr[-1500:]}")
         stage = "recorder-test"
         contract = subprocess.run([sys.executable, str(ROOT / "tools" / "test_recorder.py"), "--image",
                                    f"fsim-runtime-recorder:{tag}"], capture_output=True, text=True)
         if contract.returncode != 0:
-            raise RuntimeError(f"контракт fsim-recorder не прошёл:\n{contract.stdout[-6000:]}")
+            raise RuntimeError(f"контракт fsim-recorder не прошёл:\n{contract.stdout[-6000:]}{contract.stderr[-1500:]}")
         stage = "network-test"
         network = subprocess.run([sys.executable, str(ROOT / "tools" / "test_network.py"), "--image",
                                   f"fsim-runtime-recorder:{tag}"], capture_output=True, text=True)
         if network.returncode != 0:
-            raise RuntimeError(f"сеть стенда (FS-8) не прошла проверку:\n{network.stdout[-6000:]}")
+            raise RuntimeError(f"сеть стенда (FS-8) не прошла проверку:\n{network.stdout[-6000:]}{network.stderr[-1500:]}")
         stage = "stream-test"
         stream = subprocess.run([sys.executable, str(ROOT / "tools" / "test_stream.py"), "--image",
                                  f"fsim-runtime-stream:{tag}"], capture_output=True, text=True)
         if stream.returncode != 0:
-            raise RuntimeError(f"контракт fsim-stream не прошёл:\n{stream.stdout[-6000:]}")
+            raise RuntimeError(f"контракт fsim-stream не прошёл:\n{stream.stdout[-6000:]}{stream.stderr[-1500:]}")
         run(["docker", "tag", image, f"fsim-runtime:{target}-current"])
         run(["docker", "tag", f"fsim-runtime-recorder:{tag}", f"fsim-runtime-recorder:{target}-current"])
         run(["docker", "tag", f"fsim-runtime-stream:{tag}", f"fsim-runtime-stream:{target}-current"])
@@ -260,21 +339,18 @@ def process(work: Path, target: str, state: dict, force: bool, dry_run: bool, pu
             run(["docker", "tag", image, "fsim-runtime:stable"])
             run(["docker", "tag", f"fsim-runtime-recorder:{tag}", "fsim-runtime-recorder:stable"])
             run(["docker", "tag", f"fsim-runtime-stream:{tag}", "fsim-runtime-stream:stable"])
-        state[target] = {"commit": info["commit"], "build": info["build"], "status": "ok", "image": image,
-                         "checked_at": time.time()}
+        state[target] = state_after_success(info, image, time.time())
         if push:
             stage = "push"
             publish(push, target, tag)
         save_openapi(work, target, info, state)
-        print(f"[{target}] OK → fsim-runtime:{target}-current = {image}" + ("; stable обновлён" if target != "dev" else ""))
+        print(f"[{target}] OK → fsim-runtime:{target}-current = {image}" + ("" if not push else "; опубликован" if target == "dev" else "; опубликован, stable обновлён"))
         return True
     except Exception as error:  # noqa: BLE001 — любая поломка конвейера = тревога, current не трогаем
-        # «Сломанным» коммит считаем, только если не собралась или не прошла смоук его сборка;
-        # сбой доставки исходников (сеть, GitHub) повторится при следующем запуске
-        state[target] = {**known, "status": "failed", "checked_at": time.time(),
-                         **({"failed_commit": info["commit"]} if stage in ("build", "recorder", "stream", "smoke", "recorder-test", "network-test", "stream-test") else {})}
-        path = alert(work, target, info, f"этап «{stage}»: {error}")
-        print(f"[{target}] ПРОВАЛ на этапе {stage}, тревога: {path}", file=sys.stderr)
+        state[target] = state_after_failure(known, info["commit"], stage, time.time())
+        summary = failure_summary(target, info, {**state[target], "failed_stage": stage})
+        path = alert(work, target, info, summary, f"этап «{stage}»: {error}")
+        print(f"[{target}] ПРОВАЛ на этапе {stage}, тревога: {path}\n{error}", file=sys.stderr)
         return False
 
 
@@ -292,16 +368,6 @@ def main() -> None:
     state = json.loads(state_path.read_text()) if state_path.exists() else {}
     ok = True
     for target in args.targets.split(","):
-        # Коммит, который уже ломал сборку, повторно не гоняем — только новый или --force
-        failed = state.get(target, {}).get("failed_commit")
-        if failed and not args.force and not args.dry_run:
-            try:
-                if resolve(target)["commit"] == failed:
-                    print(f"[{target}] коммит {failed} уже не прошёл — жду новый (или --force)")
-                    ok = False
-                    continue
-            except Exception:  # noqa: BLE001
-                pass
         ok = process(args.work, target, state, args.force, args.dry_run, args.push) and ok
         state_path.write_text(json.dumps(state, indent=1))
     sys.exit(0 if ok else 2)
